@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The same for volumes: volumes that named the same file references, device path or directory
   strings were decoded once per volume. Parsing now refuses volumes that together take more
   bytes than the volume information block holds.
+- A compressed (`MAM`) file reserved its whole declared decompressed size (up to the 64 MB
+  limit) before decoding, so a 16-byte file cost 64 MB. The declared size now only caps the
+  output; the up-front reservation is at most 16x the compressed payload.
 
 - `executable_path()` matched any loaded file whose path *ends with* the executable name, so
   `CMD.EXE` could resolve to `\TOOLS\NOTCMD.EXE`. It also never resolved names Windows truncates

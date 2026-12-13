@@ -27,6 +27,8 @@ const PREFETCH_SIZE_LIMIT: u64 = PREFETCH_DECOMPRESSED_SIZE_LIMIT;
 /// large-allocation attempt before the decompressor has verified anything. 64 MB is far beyond
 /// any real prefetch file's decompressed size.
 const PREFETCH_DECOMPRESSED_SIZE_LIMIT: u64 = 64_000_000;
+/// How many times the compressed payload's size is reserved for its output up front.
+const MAM_RESERVE_RATIO: usize = 16;
 /// Signature = MAM
 // Predates this quality pass (forensic-rs 0.14 migration); left as an array literal rather
 // than the clippy-suggested byte-string form to avoid touching unrelated migration code.
@@ -214,7 +216,12 @@ fn process_compressed_data(artifact_name: &str, buffer: &[u8]) -> ForensicResult
     } else {
         compressed
     };
-    let mut decompressed = Vec::with_capacity(decompressed_size as usize);
+    // The declared size caps the output; it isn't reserved whole up front, or a few bytes of
+    // payload declaring 64 MB would cost 64 MB before the decoder has read anything. Real MAM
+    // payloads expand well under 16x; past that the buffer grows as the decoder writes.
+    let mut decompressed = Vec::with_capacity(
+        (decompressed_size as usize).min(payload.len().saturating_mul(MAM_RESERVE_RATIO)),
+    );
     decompress_bounded(
         payload,
         &mut decompressed,

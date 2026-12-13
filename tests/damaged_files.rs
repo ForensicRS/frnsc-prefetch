@@ -129,6 +129,19 @@ impl Checker {
 // One test, so the panic hook isn't shared with tests on other threads.
 #[test]
 fn damaged_and_crafted_files_are_errors() {
+    // A compressed header announcing just under the limit over a few bytes of payload: the
+    // declared size is a cap, not a reservation (used to reserve all 64 MB up front).
+    LARGEST.store(0, Ordering::Relaxed);
+    let mut mam = b"MAM\x04".to_vec();
+    mam.extend_from_slice(&63_000_000u32.to_le_bytes());
+    mam.extend_from_slice(&[0u8; 8]);
+    let _ = read_prefetch_bytes("X.EXE-00000000.pf", &mam);
+    let reserved = LARGEST.load(Ordering::Relaxed);
+    assert!(
+        reserved < 8 << 20,
+        "{reserved} bytes allocated for a 16-byte file"
+    );
+
     let samples = samples();
     let mut checker = Checker::new();
 
