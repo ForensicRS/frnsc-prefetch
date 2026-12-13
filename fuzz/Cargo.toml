@@ -1,0 +1,32 @@
+[package]
+name = "frnsc-prefetch-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the parent package's build: `cargo +nightly fuzz run <target>` from the repo root.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forensic-rs = "0.14"
+
+[dependencies.frnsc-prefetch]
+path = ".."
+
+[[bin]]
+name = "prefetch_bytes"
+path = "fuzz_targets/prefetch_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decompress"
+path = "fuzz_targets/decompress.rs"
+test = false
+doc = false
+bench = false

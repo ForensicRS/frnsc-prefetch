@@ -19,6 +19,36 @@ Module layout, one concern per file under `src/`:
 - String lengths in metric and volume entries are UTF-16 *characters*; `utf16_at_offset` takes *bytes*. Passing one as the other halved every path until 0.14's `bc6c1dc`.
 - `cargo test --doc` — the doctests on `prefetch.rs`'s public functions are the other concrete usage examples; keep them and `README.md`'s code blocks in sync with the real API when either changes.
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets. A timeout or an out-of-memory report is a finding, like a
+crash.
+
+- `prefetch_bytes`: `read_prefetch_bytes` on a whole `.pf` (MAM-compressed or not, every
+  version), then `executable_path`, the timeline and the activity records.
+- `decompress`: `decompress::decompress_bounded` alone. Input: one byte whose low nibble picks
+  the algorithm (as in the MAM signature), a little-endian `u32` output limit (capped at
+  16 MiB), then the compressed bytes. The algorithms themselves live in forensic-rs
+  (`utils::win::decompress`): a crash inside them is reported there, not patched here.
+
+What keeps a parse bounded: `PREFETCH_SIZE_LIMIT`/`PREFETCH_DECOMPRESSED_SIZE_LIMIT`, every
+count checked against the bytes it describes (`checked_range`), and the rule that the metrics
+(trace ranges, file names) and the volumes (device paths, file references, directory strings)
+together never take more than the arrays they come from, so ranges shared between entries are
+refused instead of decoded once per entry.
+
+```bash
+mkdir -p fuzz/corpus/prefetch_bytes
+cp artifacts/*/C/Windows/Prefetch/*.pf artifacts/corrupt/*.pf fuzz/corpus/prefetch_bytes/
+# Also the forensic-testenv samples (tools/fetch.py --crate frnsc-prefetch) and, so damage
+# reaches the structures, the decompressed SCCA bodies of the MAM ones.
+cargo +nightly fuzz run prefetch_bytes fuzz/corpus/prefetch_bytes -- -max_total_time=600 \
+  -timeout=10 -malloc_limit_mb=2048 -rss_limit_mb=2048
+```
+
+Never seed it with a prefetch file from a case or a live host: crash inputs carry the seed's
+bytes.
+
 ## Dependency on forensic-rs
 
 - This crate's own `version` in `Cargo.toml` tracks the **minor version** of the `forensic-rs` it targets (e.g. this crate at `0.14.0` targets `forensic-rs` `0.14.x`). Keep them in lockstep when bumping either.
