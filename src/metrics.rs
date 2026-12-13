@@ -1,4 +1,4 @@
-use forensic_rs::err::ForensicResult;
+use forensic_rs::err::{ForensicError, ForensicResult};
 
 use crate::{
     common::{
@@ -90,9 +90,29 @@ fn metrics_array_stride(
         "metrics array",
     )?];
     let mut metrics = Vec::with_capacity(info.metrics_count as usize);
+    // Each metric owns its own trace range and file name. Nothing in the format stops two
+    // metrics naming the same ones, which would decode them once per metric (M metrics over T
+    // traces is M x T): what all metrics take together can't exceed the arrays they come from.
+    let mut traces_left = u64::from(info.trace_chain_count);
+    let mut name_bytes_left = strings_array.len() as u64;
     for entry in metric_array.chunks(stride as usize) {
         let (trace_index, trace_size, blocks_to_prefetch, filename_offset, filename_length, flags) =
             extract_fields(entry);
+        traces_left = traces_left.checked_sub(trace_size as u64).ok_or_else(|| {
+            ForensicError::invalid_format(
+                "prefetch",
+                "The metrics take more trace entries than the trace chain holds (shared ranges)",
+            )
+        })?;
+        name_bytes_left = name_bytes_left
+            .checked_sub(u64::from(filename_length) * 2)
+            .ok_or_else(|| {
+                ForensicError::invalid_format(
+                    "prefetch",
+                    "The metrics' file names take more bytes than the strings array holds \
+                     (shared names)",
+                )
+            })?;
         let file = utf16_at_offset(
             strings_array,
             filename_offset as usize,
@@ -292,6 +312,67 @@ mod tests {
                 seq_number: 7
             })
         );
+    }
+
+    /// A v17 file: a 4-byte strings array ("A"), `traces` trace entries, then `metrics`
+    /// metric entries that all name trace range `0..trace_size` and string `0..name_chars`.
+    fn shared_ranges_17(
+        metrics: u32,
+        traces: u32,
+        trace_size: u32,
+        strings: &[u8],
+        name_chars: u32,
+    ) -> (Vec<u8>, PrefetchFileInformation) {
+        let mut buffer = strings.to_vec();
+        let trace_chain_offset = buffer.len() as u32;
+        buffer.resize(buffer.len() + 12 * traces as usize, 0);
+        let metrics_offsets = buffer.len() as u32;
+        for _ in 0..metrics {
+            let mut entry = [0u8; 20];
+            entry[4..8].copy_from_slice(&trace_size.to_le_bytes());
+            entry[12..16].copy_from_slice(&name_chars.to_le_bytes());
+            buffer.extend_from_slice(&entry);
+        }
+        let mut info = info_with_strings(metrics_offsets, metrics, 0, strings.len() as u32);
+        info.trace_chain_offset = trace_chain_offset;
+        info.trace_chain_count = traces;
+        (buffer, info)
+    }
+
+    /// R6 follow-up (found reading for amplification): metrics naming the same trace range
+    /// decoded it once each, so M metrics over T traces built M x T traces from M + T entries.
+    #[test]
+    fn metrics_sharing_one_trace_range_are_refused() {
+        let (buffer, info) = shared_ranges_17(2_000, 2_000, 2_000, &[0x41, 0, 0, 0], 1);
+        let err = metrics_array_17(&buffer, &info).unwrap_err();
+        assert!(err.to_string().contains("trace"), "{err}");
+    }
+
+    /// The same for file names: M metrics naming one long string decoded M copies of it.
+    #[test]
+    fn metrics_sharing_one_file_name_are_refused() {
+        let name: Vec<u8> = "A"
+            .repeat(4_000)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let (buffer, info) = shared_ranges_17(2_000, 0, 0, &name, 4_000);
+        let err = metrics_array_17(&buffer, &info).unwrap_err();
+        assert!(err.to_string().contains("file name"), "{err}");
+    }
+
+    #[test]
+    fn metrics_with_their_own_ranges_still_decode() {
+        // Two metrics, two traces: metric 0 owns trace 0, metric 1 owns trace 1, one name each.
+        let strings = [0x41, 0, 0, 0, 0x42, 0, 0, 0];
+        let (mut buffer, info) = shared_ranges_17(2, 2, 1, &strings, 1);
+        let second = info.metrics_offsets as usize + 20;
+        buffer[second..second + 4].copy_from_slice(&1u32.to_le_bytes()); // trace_index
+        buffer[second + 8..second + 12].copy_from_slice(&4u32.to_le_bytes()); // filename_offset
+        let metrics = metrics_array_17(&buffer, &info).unwrap();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[1].file, "B");
+        assert_eq!(metrics[1].traces.len(), 1);
     }
 
     #[test]
