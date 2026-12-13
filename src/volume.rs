@@ -30,10 +30,15 @@ fn parse_volume_entries(
     )?;
     let volume_count = entries.len() / stride;
     let mut volumes = Vec::with_capacity(volume_count);
+    // Each volume owns its device path, file references and directory strings. Nothing in the
+    // format stops two volumes naming the same ones, which would decode them once per volume
+    // (V volumes over R references is V x R): together they can't take more than the block.
+    let mut budget = VolumeBudget(volume_data.len().saturating_sub(entries.len()) as u64);
     for i in 0..volume_count {
         let pos = i * stride;
         let volume_device_path_offset = u32_at_pos(volume_data, pos);
         let volume_device_path_characters = u32_at_pos(volume_data, pos + 4);
+        budget.charge(u64::from(volume_device_path_characters) * 2)?;
         let device_path = utf16_at_offset(
             volume_data,
             volume_device_path_offset as usize,
@@ -45,6 +50,7 @@ fn parse_volume_entries(
         let serial_number = u32_at_pos(volume_data, pos + 16);
         let file_references_offset = u32_at_pos(volume_data, pos + 20);
         let file_references_data_size = u32_at_pos(volume_data, pos + 24);
+        budget.charge(u64::from(file_references_data_size))?;
         let file_data = &volume_data[checked_range(
             file_references_offset,
             file_references_data_size,
@@ -61,8 +67,9 @@ fn parse_volume_entries(
             ));
         }
         let directory_data = &volume_data[directory_strings_offset as usize..];
-        let directory_strings =
+        let (directory_strings, directory_bytes) =
             extract_directory_strings_23(directory_data, directory_strings_count as usize)?;
+        budget.charge(directory_bytes as u64)?;
         volumes.push(VolumeInformation {
             device_path,
             directory_strings,
@@ -137,10 +144,27 @@ fn extract_file_references_23(file_reference: &[u8]) -> ForensicResult<Vec<NtfsF
     parse_ntfs_entries(file_reference, 16)
 }
 
+/// What the volumes of one block may still take, in bytes (see [`parse_volume_entries`]).
+struct VolumeBudget(u64);
+
+impl VolumeBudget {
+    fn charge(&mut self, bytes: u64) -> ForensicResult<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            ForensicError::invalid_format(
+                "prefetch",
+                "The volumes take more bytes than the volume information block holds \
+                 (shared ranges)",
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// The directory strings, and how many bytes of `directory_strings` they took.
 fn extract_directory_strings_23(
     directory_strings: &[u8],
     count: usize,
-) -> ForensicResult<Vec<String>> {
+) -> ForensicResult<(Vec<String>, usize)> {
     // Each string takes at least 4 bytes (its length and a NUL), so the buffer caps the count.
     let mut list = Vec::with_capacity(count.min(directory_strings.len() / 4));
     let mut pos = 0;
@@ -162,7 +186,7 @@ fn extract_directory_strings_23(
         pos += 4 + (characters * 2);
         list.push(text);
     }
-    Ok(list)
+    Ok((list, pos))
 }
 
 #[cfg(test)]
@@ -226,8 +250,9 @@ mod tests {
         buffer[0..2].copy_from_slice(&2u16.to_le_bytes());
         buffer[2..4].copy_from_slice(&0x0041u16.to_le_bytes());
         buffer[4..6].copy_from_slice(&0x0042u16.to_le_bytes());
-        let strings = extract_directory_strings_23(&buffer, 1).unwrap();
+        let (strings, taken) = extract_directory_strings_23(&buffer, 1).unwrap();
         assert_eq!(strings, vec!["AB".to_string()]);
+        assert_eq!(taken, 8);
     }
 
     /// Builds a single volume-information entry (given `stride`) with no NTFS file references
@@ -321,19 +346,51 @@ mod tests {
         buffer[0..2].copy_from_slice(&2u16.to_le_bytes());
         buffer[2..4].copy_from_slice(&0x0041u16.to_le_bytes());
         buffer[4..6].copy_from_slice(&0x0042u16.to_le_bytes());
-        let strings = extract_directory_strings_23(&buffer, 1).unwrap();
+        let (strings, _) = extract_directory_strings_23(&buffer, 1).unwrap();
         assert_eq!(strings, vec!["AB".to_string()]);
     }
 
     #[test]
     fn extract_directory_strings_23_accepts_no_strings() {
-        assert!(extract_directory_strings_23(&[], 0).unwrap().is_empty());
+        assert!(extract_directory_strings_23(&[], 0).unwrap().0.is_empty());
     }
 
     #[test]
     fn extract_directory_strings_23_rejects_a_count_the_buffer_cannot_hold() {
         let buffer = vec![0u8; 8];
         assert!(extract_directory_strings_23(&buffer, u32::MAX as usize).is_err());
+    }
+
+    /// R6 follow-up (found reading for amplification): volumes naming the same file
+    /// references decoded them once each, so V volumes over R references built V x R.
+    #[test]
+    fn volumes_sharing_one_file_reference_array_are_refused() {
+        let volumes = 2_000u32;
+        let refs = 2_000u32;
+        let stride = 96usize;
+        let refs_offset = stride as u32 * volumes;
+        let refs_size = 16 + 8 * refs;
+        let mut buffer = vec![0u8; refs_offset as usize + refs_size as usize];
+        for v in 0..volumes as usize {
+            let e = &mut buffer[v * stride..(v + 1) * stride];
+            e[20..24].copy_from_slice(&refs_offset.to_le_bytes());
+            e[24..28].copy_from_slice(&refs_size.to_le_bytes());
+            e[28..32].copy_from_slice(&refs_offset.to_le_bytes()); // no directory strings
+        }
+        let refs_at = refs_offset as usize;
+        buffer[refs_at + 4..refs_at + 8].copy_from_slice(&refs.to_le_bytes());
+        for r in 0..refs as usize {
+            let at = refs_at + 16 + r * 8;
+            buffer[at..at + 8].copy_from_slice(&(r as u64 + 1).to_le_bytes());
+        }
+        let info = PrefetchFileInformation {
+            volume_information_offset: 0,
+            volume_information_size: u32::try_from(buffer.len()).unwrap(),
+            volume_count: volumes,
+            ..Default::default()
+        };
+        let err = volume_info_30(&buffer, &info).unwrap_err();
+        assert!(err.to_string().contains("volume information"), "{err}");
     }
 
     #[test]

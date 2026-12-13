@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crafted file of M metrics over T traces built M x T traces (quadratic memory, up to the
   64 MB decompressed limit). Parsing now refuses metrics that together take more trace entries
   than the trace chain holds, or more name bytes than the strings array holds.
+- The same for volumes: volumes that named the same file references, device path or directory
+  strings were decoded once per volume. Parsing now refuses volumes that together take more
+  bytes than the volume information block holds.
 
 - `executable_path()` matched any loaded file whose path *ends with* the executable name, so
   `CMD.EXE` could resolve to `\TOOLS\NOTCMD.EXE`. It also never resolved names Windows truncates
